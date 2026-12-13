@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+final-project-data/project_release/
+final-project-data/distilbert-12040acc/
+final-project-data/distilbert-ltr-results/
+final-project-data/ltr-candidates/
