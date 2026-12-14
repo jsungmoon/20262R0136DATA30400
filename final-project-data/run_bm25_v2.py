@@ -100,7 +100,7 @@ masks = {
 
 def score(reviews):
     scores = np.zeros(n_docs, dtype=np.float32)
-    for term in set(tokenize(" ".join(r.get("text", "") for r in reviews))):
+    for term in sorted(set(tokenize(" ".join(r.get("text", "") for r in reviews)))):  # fixed order: deterministic float sums
         match = weights.get(term)
         if match is not None:
             scores[match[0]] += match[1]
