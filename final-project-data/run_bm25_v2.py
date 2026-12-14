@@ -31,7 +31,7 @@ K1 = float(os.environ.get("BM25_K1", 12.0))
 B = float(os.environ.get("BM25_B", 1.0))
 TITLE_REPEAT = int(os.environ.get("BM25_TITLE_REPEAT", 3))
 CANDIDATES = int(os.environ.get("BM25_CANDIDATES", 100))
-EXCLUDE_LABELED = os.environ.get("EXCLUDE_LABELED", "1") == "1"
+EXCLUDE_LABELED = os.environ.get("EXCLUDE_LABELED", "0") == "1"
 
 root = Path("final-project-data")
 release = root / "project_release"
