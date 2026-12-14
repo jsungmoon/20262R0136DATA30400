@@ -4,3 +4,6 @@ final-project-data/project_release/
 final-project-data/distilbert-12040acc/
 final-project-data/distilbert-ltr-results/
 final-project-data/ltr-candidates/
+final-project-data/bm25v2-candidates/
+final-project-data/bm25v2-results/
+final-project-data/hybrid-ltr-results/
