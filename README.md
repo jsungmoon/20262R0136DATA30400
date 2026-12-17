@@ -41,6 +41,7 @@ Excluding labelled products helps on the holdout but cuts the public score from 
 | `final-project-data/v7-electra-large-all.ipynb` | Final stage 3: v5 retrained on all labelled queries for 3 epochs. Writes `v7-results/` |
 | `final-project-data/check_submission.py` | Validates a submission CSV |
 | `run_notebook.py` | Runs a notebook's code cells in order (`python run_notebook.py <notebook>`) |
+| `report/main.tex`, `report/framework.png` | Final report (ACM small template) and its framework figure (`report/make_framework.py`) |
 
 ## Running the experiment
 
