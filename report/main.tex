@@ -1,0 +1,290 @@
+\documentclass[acmsmall,nonacm,screen]{acmart}
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\usepackage{booktabs}
+\usepackage{graphicx}
+
+% ---------------------------------------------------------------------------
+% Holdout values come from the holdout.json files of each Kaggle run; Kaggle values
+% are public-leaderboard scores.
+\newcommand{\PriorKaggle}{0.75324}
+\newcommand{\FinalKaggle}{0.76150}
+% ---------------------------------------------------------------------------
+
+\begin{document}
+\title{Which Product Are These Reviews About?\\Hybrid Retrieval and a Cross-Encoder Cascade over a 50,000-Product Catalog}
+\author{Jisung Moon}
+\affiliation{\institution{DATA304 Big Data Analysis, Fall 2026 \quad Student ID 2023320146}\country{}}
+
+\begin{abstract}
+Each query gives five reviews of one unidentified product; the system must return ten candidate product IDs from a
+50,000-product catalog. Our pipeline has three stages. A tuned BM25 retriever and a fine-tuned DistilBERT bi-encoder
+each propose 100 products, merged by reciprocal rank fusion. An ELECTRA-base cross-encoder trained with a listwise
+learning-to-rank loss reorders the pool, and an ELECTRA-large cross-encoder rescores the top 30 in a cascade.
+A final one-to-one step uses the fact that each product is the answer to at most one query. Re-engineering lexical
+retrieval raised public Recall@10 from 0.113 to 0.505, the hybrid pool to 0.642, the rerankers to 0.751, and the
+complete system, with the large reranker retrained on all labeled queries, reaches \FinalKaggle. We also report two priors about how the data were sampled: the one that
+crossed the train--test boundary cost 22 points, and the one that stayed within the test set gained 0.2 points.
+\end{abstract}
+\maketitle
+
+\section{Task, Data, and Validation}
+The catalog contains 50{,}000 products with \texttt{item\_id}, title, store, features, and description fields.
+\texttt{train\_gold.json} holds 20{,}000 labeled instances (five reviews, the correct product, a category path) and
+\texttt{test\_queries.json} 19{,}858 unlabeled instances. Each instance has exactly one correct product, and the
+metric is Recall@10. Table~\ref{tab:data} lists the properties that shaped our design. Titles are always present;
+descriptions are missing for 39.7\% of products, whereas the long \emph{features} field is present for 97.5\%.
+A five-review query has a median of 297 word tokens, most of which express opinions (``sturdy'', ``returned'')
+rather than identify the product.
+
+\begin{table}[h]
+\caption{Data statistics (lower-cased \texttt{\textbackslash w+} tokens).}\label{tab:data}
+\small
+\begin{tabular}{lr}
+\toprule
+Catalog products / training instances / test instances & 50{,}000 / 20{,}000 / 19{,}858\\
+Empty field rate: title / store / features / description & 0.0\% / 0.1\% / 2.5\% / 39.7\%\\
+Median tokens: title / features / description & 19 / 119 / 30\\
+Median tokens per review / per five-review query (90th pct.) & 51 / 297 (737)\\
+Distinct correct products among the 20{,}000 training instances & 20{,}000\\
+Largest top-level categories (training) & Kitchen \& Dining 58\%, Home D\'ecor 15\%, Furniture 11\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Validation protocol.} We fixed a holdout of 2{,}000 labeled instances (seed 42) and trained only on the
+remaining 18{,}000. All hyperparameters were chosen on this holdout, and every method was also submitted to Kaggle.
+Except for the experiment in Section~\ref{sec:priors}, public scores were 1--3 points above holdout scores, and the
+ranking of methods never changed between the two.
+
+\section{Model and Prediction Method}
+Figure~\ref{fig:framework} shows the final pipeline. It is a funnel: cheap models narrow 50{,}000 products to 100,
+an accurate but slower model orders the 100, and the most expensive model only sees the 30 that matter for the top ten.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{framework.png}
+\caption{Overall framework, from the five reviews and the product metadata to the final ten product IDs.}
+\label{fig:framework}
+\end{figure}
+
+\subsection{Stage 1a: BM25 v2}
+Each product document is its title repeated three times, followed by store, features, and description; the query is
+the \emph{set} of distinct tokens across the five reviews. We use Okapi BM25 with $k_1=12$, $b=1.0$ and a
+non-negative IDF. Each choice addresses a property in Table~\ref{tab:data}. The features field adds identifying
+vocabulary (materials, sizes, compatible models) for the many products without a description. Distinct query
+terms stop long, repetitive reviews from dominating: an opinion word repeated twenty times should not outweigh a
+model number mentioned once. A large $k_1$ keeps term frequency nearly linear on the document side, and $b=1$ fully
+normalizes the very uneven document lengths. Repeating the title gives the most specific field more weight.
+
+\subsection{Stage 1b: fine-tuned dense bi-encoder and reciprocal rank fusion}
+Lexical matching fails when reviews and catalog use different words for the same thing (Section~\ref{sec:cases}).
+We therefore fine-tune a bi-encoder: DistilBERT (\texttt{distilbert-base-uncased}, revision \texttt{12040acc},
+pretrained only on BookCorpus and Wikipedia) with mean pooling and L2 normalization. A query is the five reviews,
+each truncated to its first 60 words and joined with ``\,|\,'' (256 tokens); a product is title, store, features,
+and description. Retrieval is exact inner-product search over all 50{,}000 products. Reciprocal rank fusion (RRF)
+then sums $1/(60+r)$ over each candidate's rank $r$ in the BM25 and dense top-100 lists and keeps the best 100. RRF
+needs no calibration between the two very different score scales and rewards products that both views rank highly.
+
+\subsection{Stage 2: ELECTRA-base cross-encoder}
+A cross-encoder reads the pair ``five reviews (40 words each) [SEP] title | store | features | description''
+(384 tokens) and outputs one logit. Unlike the bi-encoder, it attends jointly over both texts, so it can check
+whether a review about a ``10-inch skillet'' supports a lid or the skillet itself. We use the ELECTRA-base
+discriminator (\texttt{google/electra-base-discriminator}, revision \texttt{1ae76a97}, Wikipedia and BooksCorpus).
+ELECTRA's replaced-token-detection pretraining judges every token as plausible or not in context, which is close to
+our question of whether a product description is consistent with the reviews. The stage-2 score is
+$s_2 = \text{logit} + \alpha\, z(\text{RRF}) + \beta\, z(\cos)$, where $z$ standardizes a feature within the query's
+pool, $\cos$ is the bi-encoder similarity, and $\alpha=1.0$, $\beta=0.25$ were selected on the holdout.
+
+\subsection{Stage 3: ELECTRA-large cascade}
+The 24-layer ELECTRA-large discriminator (\texttt{google/electra-large-discriminator}, revision \texttt{c13c3df7})
+is about three times as expensive per pair, so it rescores only the stage-2 top 30 and the final order is
+$z(s_2) + w\, z(\text{logit}_\text{large})$ with $w=3$ chosen on the holdout. For the final submission the large model is
+retrained on all 20{,}000 labeled queries with these settings fixed (Section~\ref{sec:training}). On the holdout the gold product is in
+the stage-2 top 30 for 82.3\% of queries; Section~\ref{sec:results} shows why widening this window does not help.
+
+\subsection{Post-processing: a one-to-one prior within the test set}\label{sec:onetoone}
+All 20{,}000 training answers are distinct products, so the organizers evidently sampled products without
+replacement within a split, and the same is likely within the test set. In our stage-3 output, however, 7{,}259 test
+queries share their top-ranked product with another test query. We convert each query's cascade scores (top 30 in the
+final system) into a softmax distribution ($T=2$); a product keeps its position only for the query that gives it the highest probability,
+or for queries whose probability is at least one third of that maximum, and is moved behind the other candidates
+elsewhere. Both values were tuned on the holdout.
+
+\section{Training Process}\label{sec:training}
+\paragraph{Preparing reviews and metadata.} Review texts are used without filtering or rewriting; ratings,
+helpful votes, and timestamps are ignored. For BM25, all five reviews form one bag of distinct terms. For the neural
+models, each review is truncated to a fixed number of words before concatenation, so the fourth and fifth reviews
+are not lost to the token limit. Products are serialized as ``title | store | features | description''.
+
+\paragraph{Dense objective.} For a batch of 64 queries, the positives of all queries plus one BM25 hard negative
+per query (sampled from that query's top 30, excluding the gold product) form 128 candidate products. We minimize
+the InfoNCE loss $-\log\frac{\exp(q\cdot d^+/\tau)}{\sum_{d}\exp(q\cdot d/\tau)}$ with $\tau=0.05$ for three epochs
+(AdamW, learning rate $5\times10^{-5}$, 10\% warm-up, linear decay, fp16). In-batch negatives teach coarse category
+separation cheaply, while the BM25 negative forces the encoder to separate products that share surface terms.
+
+\paragraph{Reranker objective.} For each training query, the positive and seven negatives from its fused pool (four
+from the top 30, three from ranks 31--100) form a list of eight; we minimize softmax cross-entropy with the
+positive as the target. Compared with the pairwise loss of our first submission ($-\log\sigma(s^+-s^-)$ over one
+negative), the listwise loss compares the positive against several competitors at once, which matches the top-10
+decision. The negatives are resampled at every epoch, so the model sees about 21 different near-misses per query
+instead of the same seven. ELECTRA-base: three epochs, eight queries (64 pairs) per update, AdamW at
+$3\times10^{-5}$, 10\% warm-up, weight decay 0.01, gradient clipping at 1.0, fp16, two T4 GPUs (89 minutes).
+ELECTRA-large: two epochs at $1\times10^{-5}$ with the same groups; to fit in 16\,GB per GPU, each update accumulates
+gradients over four micro-batches of two queries (4{,}500 updates, 4.1 hours). Gold labels are used only for the
+18{,}000 training queries; holdout and test pools never contain an inserted gold product. Seeds are fixed to 42.
+
+\paragraph{Final model on all labeled data.} Once every hyperparameter had been fixed on the holdout, we retrained
+ELECTRA-large on all 20{,}000 labeled queries (the guideline allows using all provided data) for three epochs
+(7{,}500 updates, 7.1 hours); its training loss in the third epoch was 0.59--0.68, against 0.79--0.83 at the end of
+the two-epoch run. The
+hybrid pools of the 2{,}000 former holdout queries supply their negatives. Without a holdout this model can only be
+evaluated on the leaderboard, which is why we froze the cascade settings beforehand rather than tuning them on it.
+
+\section{Experimental Results}\label{sec:results}
+\begin{table}[h]
+\caption{Recall@10 of all submitted methods. Kaggle scores are from the public leaderboard.}\label{tab:main}
+\small
+\begin{tabular}{lrr}
+\toprule
+Method & Holdout & Kaggle\\
+\midrule
+BM25 v1 (title + description, rank-bm25 defaults) & 0.0995 & 0.11300\\
+Dense retrieval, DistilBERT without fine-tuning & 0.0110 & 0.01248\\
+BM25 v1 top-50 + DistilBERT cross-encoder, pairwise LTR & 0.1950 & 0.20747\\
+BM25 v2 with labeled-product exclusion (Sec.~\ref{sec:priors}) & 0.5960 & 0.28643\\
+BM25 v2 & 0.5125 & 0.50538\\
+Hybrid (BM25 v2 + fine-tuned dense, RRF), no reranker & 0.6335 & 0.64185\\
+\quad + DistilBERT cross-encoder, listwise LTR, logit $+\,z(\text{RRF})$ & 0.6625 & 0.68153\\
+\quad + ELECTRA-base cross-encoder instead (stage 2) & 0.6990 & 0.72404\\
+\quad + ELECTRA-large cascade on the top 30 (stage 3) & 0.7195 & 0.75113\\
+\quad\quad + one-to-one prior on the top-50 cascade (Sec.~\ref{sec:priors}) & 0.7250 & \PriorKaggle\\
+\quad\quad ELECTRA-large retrained on all 20{,}000 queries, + prior \textbf{(final)} & -- & \textbf{\FinalKaggle}\\
+\quad\quad average of the two ELECTRA-large models, + prior & -- & 0.76140\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:main} covers the three method families required by the guideline. Untuned dense retrieval is the
+weakest system: mean-pooled DistilBERT embeddings without a retrieval objective mainly encode generic sentiment and
+topic. Learning to rank roughly doubled the first BM25 baseline (0.113 to 0.207), but our analysis of that system
+showed the first stage was the bottleneck: the reranker placed 86.7\% of the reachable products in the top ten,
+while 77.5\% of holdout products never entered its 50-candidate pool. This motivated re-engineering retrieval first.
+
+\begin{table}[h]
+\caption{Ablation of first-stage retrieval on the holdout (each BM25 row adds one change).}\label{tab:bm25}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Configuration & R@10 & R@50 & R@100\\
+\midrule
+Title + description, $k_1=1.5$, $b=0.75$, raw concatenated query & 0.111 & 0.247 & 0.340\\
++ store and features fields & 0.199 & 0.425 & 0.548\\
++ distinct query terms & 0.288 & 0.496 & 0.594\\
++ $k_1=12$, $b=0.9$ & 0.449 & 0.689 & 0.771\\
++ $b=1.0$, title repeated three times (BM25 v2) & \textbf{0.513} & \textbf{0.741} & \textbf{0.832}\\
+\midrule
+Fine-tuned dense bi-encoder alone & 0.521 & 0.769 & 0.874\\
+Hybrid RRF pool & 0.634 & 0.851 & \textbf{0.904}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{First stage.} Table~\ref{tab:bm25} attributes the 4.6$\times$ gain of BM25 v2: indexing the features
+field (+8.8 points), saturating the query side with distinct terms (+8.9), and the near-linear term-frequency regime
+($k_1=12$, +16.1). The fine-tuned bi-encoder alone matches BM25 v2 at R@10, but the two make different mistakes:
+fusing them adds 12 points at R@10 and raises the share of queries whose answer is in the pool to 90.4\%.
+
+\paragraph{Rerankers.} With the same data, loss, and pool, replacing DistilBERT by ELECTRA-base raised the reranker
+from 0.6625 to 0.699; without the retrieval features ($\alpha=\beta=0$) it reaches 0.6345, so RRF and cosine still
+add six points of evidence the cross-encoder does not capture. The ELECTRA-large cascade adds another two points.
+It is not simply a better model: on its own it scores 0.708, below its combination with stage 2 (0.7195), so the
+two rerankers make partly independent errors. Retraining it on all labeled queries for a third epoch adds 0.8
+public points; averaging the retrained and the original large model gives the same score (0.7614), so the original
+model adds nothing once the retrained one is available. Table~\ref{tab:ranks} shows where the gain comes from: the share of
+queries answered at rank 1 rises from 36.0\% to 40.7\%, while the share outside the top 30 cannot change.
+
+\begin{table}[h]
+\caption{Rank of the correct product on the holdout after stage 2 and after stage 3 (trained on 18{,}000 queries).}\label{tab:ranks}
+\small
+\begin{tabular}{lrrrrr}
+\toprule
+ & Rank 1 & 2--10 & 11--30 & 31--100 & Not in pool\\
+\midrule
+Stage 2 (ELECTRA-base) & 36.0\% & 33.9\% & 12.4\% & 8.1\% & 9.6\%\\
+Stage 3 (ELECTRA-large cascade) & 40.7\% & 31.2\% & 10.3\% & 8.1\% & 9.6\%\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Widening the cascade does not help.} Since 17.7\% of holdout answers lie outside the stage-2 top 30, we
+rescored the top $K\in\{40,50,60,80,100\}$ with the same large model. The window then contains the answer for up to
+90.4\% of queries, but the best Recall@10 stays at 0.717--0.720 for every $K$, and the large model alone gets
+\emph{worse} as $K$ grows (0.708 at $K=30$, 0.704 at $K=100$). The model was trained mostly on negatives from the top
+30, so deeper candidates are out of its training distribution and add as many false positives as true ones.
+
+\subsection{Sampling priors: one that failed and one that transferred}\label{sec:priors}
+Every training instance refers to a different product, and no holdout product appears among the training
+products. Removing the 18{,}000 training products from the holdout candidates therefore raised BM25 v2 holdout
+Recall@10 from 0.513 to 0.596. Applying the same rule to the test set (removing all 20{,}000 labeled products)
+lowered the public score from 0.505 to 0.286: test answers evidently overlap the labeled products, so the two
+splits were sampled independently. The rule exploited an artifact of our holdout split, and we removed it.
+
+The one-to-one prior of Section~\ref{sec:onetoone} relies only on sampling \emph{within} a split, which our holdout shares with
+the test set. On the holdout it raised Recall@10 from 0.720 to 0.725, and on the leaderboard from 0.75113 to
+\PriorKaggle. The test set is ten times denser than the holdout, which made us expect a larger gain; the small
+improvement suggests that most queries that share a top-ranked product compete for a near-duplicate and that the
+reranker's probabilities are too flat to say which query should keep it. The lesson is that a holdout only validates
+the assumptions that it shares with the test set.
+
+\section{Case Study and Discussion}\label{sec:cases}
+To respect the course policy, we do not quote reviews. We describe the evidence by the product-title words that the
+five reviews share, and by catalog titles. All cases are holdout queries; ranks are given for each stage, with stage 3 taken from the cascade trained on the
+18{,}000 training queries, since the final model has seen the holdout.
+
+\paragraph{Success: TR02584 (Dispensers; BM25 not in top 100 $\rightarrow$ RRF 28 $\rightarrow$ stage 2: 4
+$\rightarrow$ final: 1).} The correct product is a black Yamazaki shampoo dispenser; the reviews share only
+\emph{shampoo} and \emph{dispenser} with its title. BM25 prefers a pack of foaming soap dispensers whose long
+title also contains \emph{pumps}, \emph{liquid}, and \emph{soap}, and it misses the correct product entirely. The
+dense retriever brings it into the pool, and both cross-encoders, which read the whole description, move it up. It
+illustrates why each stage of Figure~\ref{fig:framework} is needed.
+
+\paragraph{Success: TR09378 (Food containers; BM25 1 $\rightarrow$ RRF 29 $\rightarrow$ 13 $\rightarrow$ 4).} The
+correct product is a Sistema cereal container with a flip-top spout, 17.75 cups. The reviews share the rare words
+\emph{cereal}, \emph{spout}, and \emph{17} with its title, and BM25 ranks it first, but the bi-encoder ranks it much
+lower, so fusion demotes it to 29. The rerankers recover it. Fusion of rank lists is
+robust on average but can hide a strong lexical match, which a reranker over a deep pool can undo.
+
+\paragraph{Failure: TR01488 (Paper towel holders; stage 2: 2 $\rightarrow$ final: 18).} The correct product is a
+WYMECT adhesive under-cabinet paper towel holder in 304 stainless steel; the cascade ranks first a RIWUCT
+stainless-steel under-cabinet holder that can also be mounted with adhesive. The two listings describe the same
+kind of object in nearly the same words, and nothing in the reviews names the brand. Over the holdout, the cascade
+moved 97 answers into the top ten and 56 out of it; the five losses we inspected were all
+same-type products from another brand, as here.
+
+\paragraph{Failure: TR18740 (Upright vacuum filters; not in the pool at any stage).} The correct product is a
+Hoover WindTunnel~2 filter set identified by part numbers; the reviews share only \emph{filter} with its title,
+whereas the top-ranked product, a Riccar HEPA and charcoal filter set, shares \emph{charcoal}, \emph{hepa}, and
+\emph{part}. The identifying model name and part numbers never occur in the reviews. It is typical of the 9.6\% that no
+stage can reach: out-of-pool answers share on average 1.0 rare title word with the reviews
+(35.7\% share none), against 3.6 for answers in the top ten.
+
+\paragraph{Where the methods are limited.} (i) Furniture is the hardest category (BM25 v2 R@10 0.385): titles are
+long keyword lists shared by many near-identical items. (ii) Product families that differ only in brand, size,
+color, or pack count are rarely separated by reviews (TR01488), which caps every model. (iii) Truncating each
+review for the neural models drops late details; scoring reviews separately and aggregating would avoid this.
+(iv) The rerankers see only the pool; improving first-stage recall beyond 90\% (for example with a dense retriever
+trained on harder negatives, or category prediction from the 500-path taxonomy) is the main remaining lever.
+
+\section{Reproducibility and Policy Compliance}
+The repository \texttt{20262R0136DATA30400} contains \texttt{run\_bm25\_v2.py}, the pipeline notebooks for stages
+1--2 and for the cascade, a notebook runner, a submission validator, the holdout split, SHA-256 manifests, the
+post-processing script, and \texttt{run.sh}, which runs BM25, the stage-2 notebook, the final ELECTRA-large notebook, and the post-processing
+in order. On Kaggle, the first notebook downloads
+\texttt{project\_release.zip} from the course link, verifies its hashes, and regenerates the BM25 candidates; the
+cascade notebook reads the first notebook's saved scores. BM25 generation is deterministic; GPU training can differ
+slightly across hardware. Only the provided files and public general-domain checkpoints (DistilBERT, ELECTRA-base,
+ELECTRA-large) that were not fine-tuned on Amazon data were used. The pipeline makes no LLM API calls and sends no
+review text to any external service.
+
+\end{document}
