@@ -5,18 +5,22 @@ Each query's cascade scores (z(stage 2) + w * z(ELECTRA-large) over the top-K) b
 A product keeps its place only for the query that gives it the highest probability, or where its probability is at
 least 1/TAU of that maximum; elsewhere it is moved behind the other candidates. T and TAU were tuned on the holdout.
 
-usage: python one_to_one.py [v6-results dir] [output csv]
+usage: python one_to_one.py [v7-results or v6-results dir] [output csv]
 """
 import csv, json, sys
 from pathlib import Path
 import numpy as np
 
 here = Path(__file__).resolve().parent
-results = Path(sys.argv[1]) if len(sys.argv) > 1 else here / "v6-results"
+results = Path(sys.argv[1]) if len(sys.argv) > 1 else here / "v7-results"
 out = Path(sys.argv[2]) if len(sys.argv) > 2 else here / "final" / "2023320146_final.csv"
 T, TAU = 2.0, 3.0
-report = json.loads((results / "holdout.json").read_text(encoding="utf-8"))
-K, W = report["best_k"], report["best_w"]
+if (results / "holdout.json").exists():  # v6: depth and weight tuned on the holdout
+    report = json.loads((results / "holdout.json").read_text(encoding="utf-8"))
+    K, W = report["best_k"], report["best_w"]
+else:  # v7: trained on all labelled queries, fixed v5 holdout settings
+    report = json.loads((results / "train.json").read_text(encoding="utf-8"))
+    K, W = report["cascade_k"], report["w"]
 
 
 def z(v):
@@ -51,7 +55,7 @@ def one_to_one(rows):
 
 
 gold_path = here / "project_release" / "train_gold.json"
-if gold_path.exists():
+if gold_path.exists() and (results / "holdout-large.jsonl").exists():
     gold = {r["query_id"]: r["item_id"] for r in json.loads(gold_path.read_text(encoding="utf-8"))}
     hold = load(results / "holdout-large.jsonl")
     before = np.mean([gold[q] in ids[:10] for q, ids, _ in hold])
