@@ -15,3 +15,4 @@ python final-project-data/check_submission.py final-project-data/final/202332014
 #   python run_notebook.py v5-electra-large.ipynb     # ELECTRA-large on the 18,000 training queries, cascade weight tuned on the holdout
 #   python run_notebook.py v6-wide-cascade.ipynb      # reuses the v5 model, tunes the cascade depth on the holdout
 #   python final-project-data/one_to_one.py final-project-data/v6-results final-project-data/final-v6/2023320146_final.csv
+#   python final-project-data/dense_only.py             # dense retrieval alone -> dense-only/2023320146_final.csv

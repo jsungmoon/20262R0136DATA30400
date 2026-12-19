@@ -18,6 +18,7 @@ The local holdout is 2,000 of the 20,000 labelled queries (`final-project-data/h
 | v1 | BM25 (title + description, defaults) top 50 + DistilBERT pairwise reranker | 0.195 | 0.20747 |
 | v2 | BM25 v2 (title x3 + store + features + description, k1=12, b=1.0, distinct query tokens) | 0.5125 | 0.50538 |
 | v2-excl | v2 with labelled products excluded (`EXCLUDE_LABELED=1`) | 0.596 | 0.28643 |
+| dense | fine-tuned DistilBERT bi-encoder alone, top 10 by cosine (`dense_only.py`) | 0.5205 | 0.54456 |
 | v3 hybrid | BM25 v2 top 100 + fine-tuned dense top 100, RRF | 0.6335 | 0.64185 |
 | v3 | + DistilBERT listwise reranker | 0.6625 | 0.68153 |
 | v4 | + ELECTRA-base listwise reranker, dense-cosine feature | 0.699 | 0.72404 |
@@ -39,9 +40,10 @@ Excluding labelled products helps on the holdout but cuts the public score from 
 | `final-project-data/v6-wide-cascade.ipynb` | Reloads the v5 model and tunes the cascade depth K and weight w on the holdout. Writes `v6-results/` |
 | `final-project-data/one_to_one.py` | Post-processing. Reads `v7-results/` (or another results folder) and writes `final/2023320146_final.csv` (the best submission) |
 | `final-project-data/v7-electra-large-all.ipynb` | Final stage 3: v5 retrained on all labelled queries for 3 epochs. Writes `v7-results/` |
+| `final-project-data/dense_only.py` | Dense-only ablation for the report: ranks `hybrid-ltr-results/` candidates by bi-encoder cosine |
 | `final-project-data/check_submission.py` | Validates a submission CSV |
 | `run_notebook.py` | Runs a notebook's code cells in order (`python run_notebook.py <notebook>`) |
-| `report/main.tex`, `report/framework.png` | Final report (ACM small template) and its framework figure (`report/make_framework.py`) |
+| `report/main.tex`, `report/framework.png`, `report/main.pdf` | Final report (ACM small template) and its framework figure (`report/make_framework.py`) |
 
 ## Running the experiment
 
